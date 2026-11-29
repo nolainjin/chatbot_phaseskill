@@ -32,9 +32,9 @@ const portalMode = document.body.dataset.portalMode === "admin" ? "admin" : "ins
 const notice = text => { $("notice").textContent = text || ""; };
 function el(tag, text, cls) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; }
 function button(label, action, secondary = true) { const b = el("button", label, secondary ? "secondary" : ""); b.type = "button"; b.onclick = () => work(action); return b; }
-async function api(path, method = "GET", body) {
+async function api(path, method = "GET", body, signal) {
   const version = contextVersion;
-  const response = await fetch("/api/portal" + path, {method, credentials:"same-origin", cache:"no-store",
+  const response = await fetch("/api/portal" + path, {method, signal, credentials:"same-origin", cache:"no-store",
     headers:{"Content-Type":"application/json", "X-CSRF-Token":csrf}, body: body === undefined ? undefined : JSON.stringify(body)});
   const data = await response.json().catch(() => ({}));
   if (version !== contextVersion && path !== "/auth/logout") throw new Error("stale-context");
@@ -47,6 +47,7 @@ async function api(path, method = "GET", body) {
 }
 function clearWorkspace() {
   contextVersion++;
+  stopUpdates();
   resetCaseView(); offset = 0;
   $("workspace").hidden = true; $("verify").hidden = true; $("email-verify").hidden = true; $("signup").hidden = true;
   $("registration-panel").hidden = true; $("testbed-panel").hidden = true; $("admin-denied").hidden = true; $("login").hidden = false;
@@ -84,6 +85,144 @@ function has(p) { return permissions.includes(p); }
 const intakeStatus = status => status === "complete" ? "센터 보고서 등록" : "접수 진행 중";
 const reviewStatus = status => ({unreviewed:"상담사 미확인",reviewed:"상담사 검토 완료",needs_followup:"추가 확인 필요"}[status] || "상담사 미확인");
 const evidenceStatus = status => ({confirmed:"내담자 진술",answered:"내담자 진술",unclear:"추가 확인 필요",unconfirmed:"미확인",declined:"답변하지 않음",not_applicable:"해당 없음"}[status] || "미확인");
+const portalTitle = document.title;
+const soundKey = "portal-intake-alert-sound";
+let soundEnabled = false, audioContext = null, updatePoll = null;
+const pendingUpdates = new Map();
+try { soundEnabled = localStorage.getItem(soundKey) === "on"; } catch (_) { /* unavailable storage */ }
+
+function showSoundChoice() {
+  $("sound-toggle").textContent = soundEnabled ? "알림 소리 끄기" : "알림 소리 켜기";
+  $("sound-toggle").setAttribute("aria-pressed", String(soundEnabled));
+}
+function prepareSound() {
+  if (!soundEnabled || !updatePoll) return;
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!audioContext && Audio) audioContext = new Audio();
+    if (audioContext?.state === "suspended") audioContext.resume().catch(() => {});
+  } catch (_) { /* Visual alerts also work without audio. */ }
+}
+$("sound-toggle").onclick = () => {
+  soundEnabled = !soundEnabled;
+  try { localStorage.setItem(soundKey, soundEnabled ? "on" : "off"); } catch (_) {}
+  showSoundChoice();
+};
+showSoundChoice();
+// A remembered preference still needs a user gesture on browsers with autoplay restrictions.
+document.addEventListener("click", prepareSound);
+function playUpdateSound(crisis) {
+  if (!soundEnabled) return;
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!audioContext && Audio) audioContext = new Audio();
+    if (audioContext?.state !== "running") return;
+    const tone = audioContext.createOscillator(), volume = audioContext.createGain();
+    const now = audioContext.currentTime;
+    tone.frequency.setValueAtTime(crisis ? 740 : 520, now);
+    if (crisis) tone.frequency.setValueAtTime(920, now + 0.1);
+    volume.gain.setValueAtTime(0.0001, now);
+    volume.gain.exponentialRampToValueAtTime(0.08, now + 0.015);
+    volume.gain.exponentialRampToValueAtTime(0.0001, now + 0.23);
+    tone.connect(volume); volume.connect(audioContext.destination);
+    tone.start(now); tone.stop(now + 0.24);
+  } catch (_) { /* An unavailable audio output must not interrupt polling. */ }
+}
+function renderUpdates() {
+  const updates = [...pendingUpdates.values()];
+  const lines = [];
+  for (const kind of ["complete", "crisis"]) {
+    const group = updates.filter(update => update.kind === kind);
+    if (!group.length) continue;
+    const tests = group.filter(update => update.test).length;
+    const count = group.length + "건" + (tests ? " (시험 " + tests + "건 포함)" : "");
+    lines.push(kind === "complete" ? "새로 전달된 접수 " + count :
+      "위기 표현이 나온 접수 " + count + " — 대화가 아직 끝나지 않았을 수 있어요");
+  }
+  const crisis = updates.some(update => update.kind === "crisis");
+  $("updates").dataset.crisis = String(crisis);
+  $("update-message").setAttribute("role", crisis ? "alert" : "status");
+  $("update-message").textContent = lines.join("\n");
+  $("update-actions").hidden = !pendingUpdates.size;
+  document.title = (pendingUpdates.size ? "(" + pendingUpdates.size + ") " : "") + portalTitle;
+}
+function dismissUpdates() {
+  pendingUpdates.clear();
+  renderUpdates();
+}
+function stopUpdates() {
+  clearTimeout(updatePoll?.timer);
+  clearTimeout(updatePoll?.delayTimer);
+  updatePoll?.controller?.abort();
+  updatePoll = null;
+  $("update-delay").textContent = "";
+  dismissUpdates();
+  $("sound-toggle").hidden = true;
+}
+function scheduleUpdates(poll) {
+  clearTimeout(poll.timer);
+  const retry = !poll.ready && poll.failures > 0 && poll.failures <= 3;
+  poll.timer = setTimeout(() => pollUpdates(poll), retry ? 5000 : document.hidden ? 60000 : 30000);
+}
+function watchUpdateDelay(poll, lastSuccess) {
+  clearTimeout(poll.delayTimer);
+  $("update-delay").textContent = "";
+  poll.delayTimer = setTimeout(() => {
+    if (updatePoll !== poll) return;
+    const time = lastSuccess?.toTimeString().slice(0, 5);
+    $("update-delay").textContent = "새 접수 확인이 늦어지고 있어요" + (time ? " · 마지막 확인 " + time : "");
+  }, 120000);
+}
+async function pollUpdates(poll) {
+  if (updatePoll !== poll) return;
+  poll.timer = null;
+  const controller = new AbortController();
+  poll.controller = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  const path = "/intakes/updates" + query() + (poll.initial ? "&initial=1" : "");
+  poll.initial = false;
+  try {
+    const data = await api(path, "GET", undefined, controller.signal);
+    if (updatePoll !== poll) return;
+    const tests = new Set(data.test);
+    let changed = false, newCrisis = false;
+    for (const kind of ["complete", "crisis"]) {
+      for (const id of data[kind]) {
+        if (poll.seen[kind].has(id)) continue;
+        poll.seen[kind].add(id);
+        if (!poll.ready) continue;
+        if (pendingUpdates.get(id)?.kind !== "crisis") pendingUpdates.set(id, {kind, test:tests.has(id)});
+        changed = true;
+        if (kind === "crisis") newCrisis = true;
+      }
+    }
+    poll.ready = true;
+    watchUpdateDelay(poll, new Date());
+    if (changed) { renderUpdates(); playUpdateSound(newCrisis); }
+  } catch (_) {
+    poll.failures++;
+  } finally {
+    clearTimeout(timeout);
+    poll.controller = null;
+  }
+  if (updatePoll === poll) scheduleUpdates(poll);
+}
+function startUpdates() {
+  updatePoll = {initial:true, ready:false, failures:0, seen:{complete:new Set(), crisis:new Set()}};
+  watchUpdateDelay(updatePoll, null);
+  $("sound-toggle").hidden = false;
+  pollUpdates(updatePoll);
+}
+document.addEventListener("visibilitychange", () => {
+  if (updatePoll?.timer != null && (updatePoll.ready || updatePoll.failures > 3)) scheduleUpdates(updatePoll);
+});
+$("update-dismiss").onclick = () => { dismissUpdates(); $("refresh").focus(); };
+$("update-refresh").onclick = () => work(async () => {
+  $("search").value = ""; offset = 0; resetCaseView();
+  await refreshCases();
+  $("search").focus();
+});
+
 async function load() {
   const me = await api("/me"); csrf = me.csrf;
   isRegistrar = Boolean(me.registrar);
@@ -184,6 +323,7 @@ async function loadOrganizations() {
 async function reloadOrganizations() { await load(); }
 function clearInstitutionContext() {
   contextVersion++;
+  stopUpdates();
   resetCaseView(); $("search").value = ""; $("search-status").textContent = "";
   org = ""; permissions = []; offset = 0; selected = null;
   for (const id of ["cases","metrics","links","members"]) $(id).replaceChildren();
@@ -231,6 +371,7 @@ async function loadDevices() {
 }
 async function selectOrg() {
   contextVersion++;
+  stopUpdates();
   resetCaseView();
   for (const id of ["cases", "metrics", "links", "members"]) $(id).replaceChildren();
   org = $("org").value; permissions = JSON.parse($("org").selectedOptions[0].dataset.permissions); offset = 0; selected = null;
@@ -240,14 +381,26 @@ async function selectOrg() {
   $("institution-testbed-result").replaceChildren();
   $("institution-testbed-start").disabled = !has("link:issue");
   $("institution-testbed-permission").textContent = has("link:issue") ? "선택 기관: " + $("org").selectedOptions[0].textContent : "테스트 링크를 만들려면 이 기관의 접수 링크 발급 권한이 필요합니다.";
+  if (has("report:read")) startUpdates();
   await refresh();
 }
-async function refresh() {
-  if (has("report:read")) {
-    const sum = await api("/summary" + query());
-    $("metrics").replaceChildren(...[["전체 접수",sum.total],["전달 완료",sum.complete],["미확인",sum.unreviewed]].map(([label,n]) => { const d=el("div",undefined,"metric"); d.append(el("strong",n),el("span",label)); return d; }));
-    await list();
+async function refreshCases() {
+  const acknowledged = new Map(pendingUpdates);
+  const sum = await api("/summary" + query());
+  $("metrics").replaceChildren(...[["전체 접수",sum.total],["전달 완료",sum.complete],["미확인",sum.unreviewed]].map(([label,n]) => { const d=el("div",undefined,"metric"); d.append(el("strong",n),el("span",label)); return d; }));
+  const crisisMetric = el("div", undefined, sum.crisis_unreviewed > 0 ? "metric crisis-count" : "metric");
+  crisisMetric.append(el("strong", sum.crisis_unreviewed), el("span", "위기 확인 필요"));
+  $("metrics").append(crisisMetric);
+  const rendered = await list();
+  if (rendered) {
+    for (const id of rendered) {
+      if (acknowledged.has(id) && pendingUpdates.get(id) === acknowledged.get(id)) pendingUpdates.delete(id);
+    }
+    if (acknowledged.size) renderUpdates();
   }
+}
+async function refresh() {
+  if (has("report:read")) await refreshCases();
   if (has("link:issue")) {
     const links=await api("/links"+query()); $("links").replaceChildren();
     links.slice(0,8).forEach(l => { const d=el("div"); d.append(el("span",l.management_id+" · "+(l.revoked?"회수됨":l.consumed?"접수됨":"미사용")));
@@ -275,12 +428,14 @@ async function list() {
     const b=button("",()=>showReport(item.id));
     b.append(el("span",item.management_id,"case-title"),el("span","저장 "+new Date(item.updated_at||item.created_at).toLocaleString(),"case-meta"));
     const badges=el("span",undefined,"case-badges");
-    if(/^TEST-/.test(item.management_id)) badges.append(el("span","TESTBED 합성","badge attention"));
-    else if(/^TRY-/.test(item.management_id)) badges.append(el("span","공용 시험 링크","badge attention"));
-    badges.append(el("span",intakeStatus(item.status),"badge"),el("span",reviewStatus(item.review_status),"badge"+(item.review_status==="needs_followup"?" attention":"")));
+    if(/^TEST-/.test(item.management_id)) badges.append(el("span","TESTBED 합성","badge attention test"));
+    else if(/^TRY-/.test(item.management_id)) badges.append(el("span","공용 시험 링크","badge attention test"));
+    if (item.crisis) badges.append(el("span", "위기 표현", "badge crisis"));
+    badges.append(el("span",intakeStatus(item.status),"badge"),el("span",reviewStatus(item.review_status),"badge"+(item.review_status==="needs_followup"?" attention":item.review_status==="reviewed"?"":" unreviewed")));
     b.append(badges);
-    b.dataset.caseId=item.id; b.className="case";b.setAttribute("aria-current",String(item.id===selected));$("cases").append(b);
+    b.dataset.caseId=item.id; b.className=item.crisis_needs_review ? "case crisis-unreviewed" : "case";b.setAttribute("aria-current",String(item.id===selected));$("cases").append(b);
   }); $("prev").disabled=offset===0;$("next").disabled=data.items.length<20;
+  return data.items.map(item => item.id);
 }
 async function showReport(id) {
   const request = ++reportVersion;
@@ -299,7 +454,29 @@ async function showReport(id) {
   target.append(meta);
   const reportRepairs=r.summary.report_quality?.repairs;
   if(Array.isArray(reportRepairs)&&reportRepairs.length) target.append(el("p","내용이 맞지 않는 항목을 다시 정리했습니다. 미확인 항목은 상담사가 직접 확인해 주세요.","report-repair-notice"));
-  if(r.summary.red_flags?.length) target.append(el("p","사람 확인 필요: 저장된 확인 신호가 있습니다. 상담사가 내용을 직접 확인해 주세요."));
+  const summary = r.summary;
+  const flaggedSlot = Array.isArray(summary.red_flags) && summary.red_flags.length > 0;
+  const codes = summary.crisis_reasons ?? [summary.track === "위기" && "track", flaggedSlot && "red_flag"];
+  const reasonLabels = {signal:"대화 중 위기 표현 감지", safety:"가정·대인 안전 우려 표현", track:"트랙 위기", red_flag:"계획·수단 칸 응답"};
+  const reasons = codes.map(code => reasonLabels[code]).filter(Boolean);
+  if (summary.crisis_detected || reasons.length) {
+    const box = el("div", undefined, "report-section crisis-box");
+    box.append(el("h3", "위기 표현"));
+    if (reasons.length) {
+      const reasonList = el("p", undefined, "crisis-reasons");
+      reasons.forEach(reason => reasonList.append(el("span", reason, "badge crisis")));
+      box.append(reasonList);
+    }
+    if (has("raw:read") && !r.raw_expired) (summary.crisis_notes || []).forEach((note, index) => {
+      const field = el("div", undefined, "field");
+      field.append(el("p", note.text));
+      (r.sources["crisis:" + index] || []).forEach(source =>
+        field.append(sourceLink("출처 #" + source.seq, source)));
+      box.append(field);
+    });
+    box.append(el("p", "대화 중 자해·자살·타해나 안전을 위협받는다는 표현이 규칙이나 AI 판단에 걸리면 표시합니다. 위험 정도를 판단한 것이 아니니 직접 확인해 주세요.", "hint"));
+    target.append(box);
+  }
   if(Array.isArray(r.summary.attention_notes)&&r.summary.attention_notes.length){
     const attention=el("div",undefined,"report-section attention-notes");
     attention.append(el("h3","상담사 확인 필요"),el("p","가족이나 집에 대한 두려움을 말한 문장을 쪼개지 않고 그대로 남겼습니다. 상담사가 직접 확인해 주세요.","hint"));

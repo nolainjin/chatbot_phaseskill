@@ -305,6 +305,9 @@ def test_reply_call_crisis_escalation_keeps_plan_and_means(stub, monkeypatch):
     result = chat.handle_message("escalate", "곧 마지막 페이지를 덮으려고요. 방 안에 끈을 준비해 뒀어요.", _settings())
     assert session.slots["track"] == "위기"
     assert session.slots["crisis_plan_means"] == "방 안에 끈을 준비해 뒀어요"
+    summary = chat._session_summary(session, _schema())
+    assert summary["crisis_notes"] == [] and summary["crisis_last_at"]
+    assert summary["crisis_reasons"] == ["track", "red_flag"]
     assert "109" in result["reply"] and "119" in result["reply"]
 
 

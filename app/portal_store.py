@@ -27,7 +27,7 @@ def retained_summary(value):
         return {key: retained_summary(item) for key, item in value.items()
                 if key not in {"center_requests", "sources", "quotes", "source_turns",
                                "slot_evidence", "slot_revisions", "source_text",
-                               "request_results", "attention_notes"}}
+                               "request_results", "attention_notes", "crisis_notes"} and not key.startswith("crisis:")}
     if isinstance(value, list):
         return [retained_summary(item) for item in value]
     return value
@@ -191,7 +191,7 @@ def _shared_summary(summary, raw_expired):
     return {
         "slots": {key: value for key, value in slots.items() if plain(value)},
         "slot_evidence": {key: {field: item[field] for field in ("status", "value") if plain(item.get(field))}
-                          for key, item in evidence.items() if isinstance(item, dict)},
+                          for key, item in evidence.items() if isinstance(item, dict) and not key.startswith("crisis:")},
         "attention_notes": [{"text": note["text"]} for note in summary.get("attention_notes") or []
                             if isinstance(note, dict) and isinstance(note.get("text"), str)],
         "center_requests": [{field: item[field] for field in ("label", "category", "text", "status") if isinstance(item.get(field), str)}
@@ -310,7 +310,7 @@ def project(session_id):
                         sources[slot] = matches
             for key, evidence in summary.get("slot_evidence", {}).items():
                 source = evidence.get("source") if isinstance(evidence, dict) else None
-                if (key.startswith(("center_request:", "attention:")) and isinstance(source, dict)
+                if (key.startswith(("center_request:", "attention:", "crisis:")) and isinstance(source, dict)
                         and isinstance(source.get("day"), str)
                         and isinstance(source.get("seq"), int) and source.get("role") == "user"):
                     sources[key] = [source]
@@ -347,14 +347,13 @@ def detail(conn, org_id, intake_id):
                        "WHERE i.org_id=%s AND i.id=%s", (org_id, intake_id)).fetchone()
     if not row:
         raise HTTPException(404, "접수 기록을 찾을 수 없습니다.")
-    if row.get("raw_expired") and isinstance(row.get("summary"), dict):
+    if row.get("raw_expired"):
         # Read-time defense for legacy report_snapshots persisted before the
         # retention scrub was introduced. A later project() call repairs it.
         row["summary"] = retained_summary(row["summary"])
         row["sources"] = {}
-    elif isinstance(row.get("summary"), dict):
+    else:
         documents = None
-        raw_boundary_hit = False
         permitted = conn.execute(
             "SELECT maeum.permitted(%s,%s) AS ok", (org_id, "raw:read")
         ).fetchone()
@@ -368,9 +367,20 @@ def detail(conn, org_id, intake_id):
                 row["summary"] = retained_summary(row["summary"])
                 row["sources"] = {}
                 row["raw_expired"] = True
-                documents = None
-                raw_boundary_hit = True
-        if not raw_boundary_hit:
+        else:
+            summary = row["summary"]
+            if isinstance(summary, dict):
+                summary.pop("crisis_notes", None)
+                evidence = summary.get("slot_evidence")
+                if isinstance(evidence, dict):
+                    summary["slot_evidence"] = {key: item for key, item in evidence.items()
+                                                if not key.startswith("crisis:")}
+            sources = row.get("sources")
+            if isinstance(sources, dict):
+                row["sources"] = {key: refs for key, refs in sources.items() if not key.startswith("crisis:")}
+            else:
+                row["sources"] = {}
+        if not row.get("raw_expired") and isinstance(row["summary"], dict):
             projection = report_quality.project(row["summary"], row.get("sources") or {}, documents)
             row["summary"] = projection["summary"]
             row["sources"] = projection["sources"]

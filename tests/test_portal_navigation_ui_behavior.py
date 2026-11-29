@@ -6,7 +6,7 @@ import subprocess
 SCRIPT = (Path(__file__).resolve().parents[1] / "static/portal/app.js").read_text()
 
 
-def run(source, assertions):
+def run(source, assertions, setup=""):
     code = """
 const vm = require('node:vm');
 function node(tag='', text='') {
@@ -28,9 +28,10 @@ const c = {console,Date,Error,encodeURIComponent,document:{createElement:node},
  syncCaseView(){},notice(){},clearWorkspace(){c.cleared=true;c.contextVersion++},
  clearInstitutionContext(){c.denied=true;c.contextVersion++}};
 vm.createContext(c);
+SETUP
 vm.runInContext(SOURCE,c);
 (async()=>{ ASSERTIONS })().catch(e=>{console.error(e);process.exitCode=1});
-""".replace("SOURCE", json.dumps(source)).replace("ASSERTIONS", assertions)
+""".replace("SOURCE", json.dumps(source)).replace("SETUP", setup).replace("ASSERTIONS", assertions)
     result = subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True)
     return json.loads(result.stdout)
 
@@ -157,3 +158,161 @@ console.log(JSON.stringify({notices:walk(nodes.report).filter(n=>n.text?.include
  preserved:walk(nodes.report).some(n=>n.text==='걱정을 다루는 방법을 배우고 싶어요')}));
 """)
     assert result == {"notices": 0, "preserved": True}
+
+
+def test_crisis_report_reasons_quotations_and_raw_boundary():
+    source = SCRIPT[SCRIPT.index("async function showReport("):SCRIPT.index('$("google-login").onclick')]
+    result = run(source, """
+c.has=p=>p==='raw:read';
+const data={management_id:'TEST-C',status:'in_progress',updated_at:'2026-11-05',version:2,
+ summary:{crisis_detected:true,crisis_reasons:['signal','track','red_flag'],crisis_notes:[{text:'합성 문장'}],
+ track:'위기',red_flags:['crisis_plan_means']},slot_labels:{},sources:{'crisis:0':[{seq:3}]},reviews:[]};
+c.api=async()=>data;
+async function boxText(){await c.showReport('c');const box=nodes.report.children.find(n=>n.children[0]?.text==='위기 표현');
+ const walk=n=>[n.text,...n.children.flatMap(walk)];return walk(box);}
+const active=await boxText();c.has=()=>false;const noRaw=await boxText();
+data.raw_expired=true;c.has=()=>true;const expired=await boxText();
+data.summary.crisis_reasons=['safety','track'];const safety=await boxText();
+delete data.summary.crisis_reasons;data.summary.crisis_signal_detected=true;const legacy=await boxText();
+delete data.summary.track;delete data.summary.red_flags;const flagOnly=await boxText();
+console.log(JSON.stringify({active,noRaw,expired,safety,legacy,flagOnly}));
+""")
+    labels = {"대화 중 위기 표현 감지", "가정·대인 안전 우려 표현", "트랙 위기", "계획·수단 칸 응답"}
+    shown = lambda texts: [text for text in texts if text in labels]
+    assert shown(result["active"]) == ["대화 중 위기 표현 감지", "트랙 위기", "계획·수단 칸 응답"]
+    assert "합성 문장" in result["active"] and "출처 #3" in result["active"]
+    assert "합성 문장" not in result["noRaw"] and "출처 #3" not in result["noRaw"]
+    assert "위기 표현" in result["expired"] and "합성 문장" not in result["expired"]
+    assert shown(result["safety"]) == ["가정·대인 안전 우려 표현", "트랙 위기"]
+    assert shown(result["legacy"]) == ["트랙 위기", "계획·수단 칸 응답"]
+    assert all("위기 표현 감지" not in text for text in result["legacy"] + result["flagOnly"])
+    assert result["flagOnly"][-1] == "대화 중 자해·자살·타해나 안전을 위협받는다는 표현이 규칙이나 AI 판단에 걸리면 표시합니다. 위험 정도를 판단한 것이 아니니 직접 확인해 주세요."
+
+
+def run_update_screen(assertions):
+    # Execute the production API, institution switch, refresh, logout and timers.
+    source = (SCRIPT[SCRIPT.index("async function api("):SCRIPT.index("const emailMode")]
+              + SCRIPT[SCRIPT.index("const portalTitle"):SCRIPT.index("async function load()")]
+              + SCRIPT[SCRIPT.index("function clearInstitutionContext()"):SCRIPT.index("function configureTestbed")]
+              + SCRIPT[SCRIPT.index("async function selectOrg()"):SCRIPT.index("async function showReport(")]
+              + SCRIPT[SCRIPT.index("async function logout()"):SCRIPT.index('$("logout").onclick')])
+    setup = """
+const assert=require('node:assert/strict'), tasks=new Map(), listeners={}, memory=new Map(), tones=[];
+let serial=0, feed={complete:['old'],crisis:[]};
+let rows=[{id:'c',management_id:'TEST-C',crisis:true,crisis_needs_review:true,review_status:'reviewed'}];
+const requests=[];
+c.AbortController=AbortController;
+c.document.title='기관 포털';c.document.addEventListener=(name,fn)=>listeners[name]=fn;
+c.localStorage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v)};
+c.setTimeout=(fn,ms)=>{tasks.set(++serial,{fn,ms});return serial};c.clearTimeout=id=>tasks.delete(id);
+c.window.AudioContext=class {state='running';currentTime=0;
+ createOscillator(){return {frequency:{setValueAtTime:v=>tones.push(v)},connect(){},start(){},stop(){}}}
+ createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){}}}};
+c.work=fn=>fn();c.resetCaseView=()=>{};c.loadDevices=async()=>{};
+c.has=p=>c.permissions.includes(p);c.query=()=>'?org_id='+c.org;
+nodes.search.value='';
+const choose=id=>{nodes.org.value=id;nodes.org.selectedOptions=[{dataset:{permissions:'["report:read"]'}}];};
+const response=(body,status=200)=>({ok:status===200,status,json:async()=>body});
+c.fetch=async (path,options)=>{
+ if(path.includes('/intakes/updates')){requests.push(path);return typeof feed==='function'?feed(options.signal):response(feed);}
+ if(path.includes('/summary'))return response({total:1,complete:0,unreviewed:1,crisis_unreviewed:1});
+ if(path.includes('/intakes?')){
+   const search=new URL('https://synthetic.invalid'+path).searchParams.get('search');
+   return response({items:rows.filter(row=>row.management_id.includes(search))});
+ }
+ return response({});
+};
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+async function tick(ms=30000){
+ const matches=[...tasks].filter(([,task])=>task.ms===ms);assert.equal(matches.length,1);
+ const [id,task]=matches[0];
+ tasks.delete(id);await task.fn();
+}
+const title=()=>c.document.title, msg=()=>nodes['update-message'].textContent;
+"""
+    return run(source, assertions + '\nconsole.log(JSON.stringify(true));', setup)
+
+
+def test_poll_baseline_union_sound_and_refresh():
+    assert run_update_screen("""
+choose('A');await c.selectOrg();await settle();
+assert.equal(title(),'기관 포털');assert.equal(nodes['update-actions'].hidden,true);
+assert.equal(nodes.cases.children[0].className,'case crisis-unreviewed');
+assert.ok(nodes.cases.children[0].children[2].children.some(n=>n.text==='위기 표현'));
+assert.equal(nodes['sound-toggle'].attributes['aria-pressed'],'false');
+feed={complete:['done','old'],crisis:[]};await tick();
+assert.equal(msg(),'새로 전달된 접수 1건');assert.equal(title(),'(1) 기관 포털');
+assert.equal(nodes['update-message'].attributes.role,'status');assert.deepEqual(tones,[]);
+nodes['sound-toggle'].onclick();listeners.click();assert.deepEqual([...memory.values()],['on']);
+feed={complete:['both','done','old'],crisis:['ongoing','both']};await tick();
+assert.equal(msg(),'새로 전달된 접수 1건\\n위기 표현이 나온 접수 2건 — 대화가 아직 끝나지 않았을 수 있어요');
+assert.equal(title(),'(3) 기관 포털');assert.equal(nodes['update-message'].attributes.role,'alert');
+assert.deepEqual(tones,[740,920]);
+rows=['both','done','ongoing'].map(id=>({id,management_id:id}));
+await nodes['update-refresh'].onclick();
+assert.equal(title(),'기관 포털');assert.equal(msg(),'');assert.ok(nodes['update-actions'].hidden);
+await tick();assert.equal(msg(),'');assert.deepEqual(tones,[740,920]);
+feed={complete:['new','both','done','old'],crisis:['ongoing','both']};await tick();
+assert.equal(title(),'(1) 기관 포털');assert.equal(tones.at(-1),520);
+nodes['update-dismiss'].onclick();assert.equal(title(),'기관 포털');
+await c.logout();assert.equal(tasks.size,0);assert.ok(nodes['sound-toggle'].hidden);
+""")
+
+
+def test_search_refresh_keeps_unrendered_alerts_and_test_counts():
+    assert run_update_screen("""
+choose('A');await c.selectOrg();await settle();
+feed={complete:['a','b','old'],crisis:['a','c'],test:['a','b']};await tick();
+assert.equal(msg(),'새로 전달된 접수 1건 (시험 1건 포함)\\n위기 표현이 나온 접수 2건 (시험 1건 포함) — 대화가 아직 끝나지 않았을 수 있어요');
+rows=[{id:'a',management_id:'TEST-ALPHA'},{id:'b',management_id:'TRY-BETA'}];
+nodes.search.value='ALPHA';await c.refresh();
+assert.ok(nodes.cases.children.length===1 && nodes.cases.children[0].dataset.caseId==='a');
+assert.equal(msg(),'새로 전달된 접수 1건 (시험 1건 포함)\\n위기 표현이 나온 접수 1건 — 대화가 아직 끝나지 않았을 수 있어요');
+await nodes['update-refresh'].onclick();assert.equal(title(),'(1) 기관 포털');
+nodes['update-dismiss'].onclick();assert.equal(msg(),'');
+""")
+
+
+def test_poll_timeout_retries_then_regular_interval_and_delay_recovery():
+    assert 'id="update-delay" role="status"' in (Path(__file__).resolve().parents[1] / "static/portal/index.html").read_text()
+    assert run_update_screen("""
+feed=signal=>new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(Error('timeout'))));
+choose('A');await c.selectOrg();await tick(15000);await settle();
+feed=()=>response({},429);await tick(5000);
+feed=()=>{throw Error('offline')};await tick(5000);await tick(5000);
+assert.equal(requests.length,4);
+assert.ok(requests[0].endsWith('&initial=1') && requests.slice(1).every(path=>!path.includes('initial=')));
+feed={complete:['baseline'],crisis:[],test:[]};await tick();assert.equal(msg(),'');
+feed=()=>response({},429);await tick();
+feed=()=>{throw Error('offline')};await tick();await tick();
+assert.equal(nodes['update-delay'].textContent,'');
+await tick(120000);assert.match(nodes['update-delay'].textContent,/^새 접수 확인이 늦어지고 있어요 · 마지막 확인 [0-2][0-9]:[0-5][0-9]$/);
+feed={complete:['new','baseline'],crisis:[],test:[]};await tick();
+assert.equal(nodes['update-delay'].textContent,'');assert.equal(msg(),'새로 전달된 접수 1건');
+""")
+
+
+def test_poll_visibility_context_switch_late_response_and_denials():
+    assert run_update_screen("""
+choose('A');await c.selectOrg();await settle();
+c.document.hidden=true;listeners.visibilitychange();
+feed=()=>{throw new Error('offline')};await tick(60000);assert.equal(msg(),'');
+let finish,signalA;feed=signal=>{signalA=signal;return new Promise(resolve=>finish=resolve)};
+const old=tick(60000);
+feed={complete:['b-old'],crisis:['b-risk']};choose('B');await c.selectOrg();await settle();
+assert.equal(signalA.aborted,true);finish(response({},403));await old;
+assert.equal(c.org,'B');assert.equal(title(),'기관 포털');
+c.document.hidden=false;listeners.visibilitychange();
+feed={complete:['b-new','b-old'],crisis:['b-risk']};await tick();assert.equal(title(),'(1) 기관 포털');
+feed=()=>response({},403);await tick();assert.equal(tasks.size,0);assert.equal(c.org,'');assert.equal(msg(),'');
+feed={complete:[],crisis:[]};choose('B');await c.selectOrg();await settle();
+feed=()=>response({},401);await tick();assert.equal(tasks.size,0);assert.ok(nodes.workspace.hidden);
+""")
+
+
+def test_remembered_sound_and_unavailable_storage():
+    source = SCRIPT[SCRIPT.index("const portalTitle"):SCRIPT.index("async function load()")]
+    for available, pressed in [(True, "true"), (False, "false")]:
+        setup = "c.document.addEventListener=()=>{};c.localStorage={getItem(){%s}};" % (
+            "return 'on'" if available else "throw Error('blocked')")
+        assert run(source, "console.log(JSON.stringify(nodes['sound-toggle'].attributes['aria-pressed']));", setup) == pressed

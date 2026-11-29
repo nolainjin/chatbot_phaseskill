@@ -1642,7 +1642,7 @@ def test_shared_review_view_shows_only_that_links_cases(env):
         r = c.post("/api/chat", json={"session_id": sid, "session_token": r.json()["session_token"], "message": text})
         assert r.status_code == 200, r.text
 
-    chat_once(shared, "요즘 회사 일 때문에 마음이 불안하고 잠을 잘 못 자요.")
+    chat_once(shared, "요즘 회사 일 때문에 죽고 싶다는 생각이 들어요.")
     chat_once(other, "다른 공용 링크로 남긴 이야기예요.")
     # A per-visit link minted on 11/10 morning before the parent hash (TRY-<name>-<8 hex>) still belongs to its link.
     legacy = secrets.token_urlsafe(32)
@@ -1660,6 +1660,7 @@ def test_shared_review_view_shows_only_that_links_cases(env):
     assert any(t["role"] == "user" and "회사 일" in t["text"] for t in turns) and any(t["role"] == "assistant" for t in turns)
     summary = next(case for case in body["cases"] if case["case"].startswith("TRY-SAMENAME-"))["summary"]
     assert set(summary) == {"slots", "slot_evidence", "attention_notes", "center_requests"}
+    assert not any(key.startswith("crisis:") for key in summary["slot_evidence"])
     assert all(set(item) <= {"status", "value"} for item in summary["slot_evidence"].values())
     assert body["slot_labels"] and "track" not in dict(body["slot_labels"])
     assert post(a, "/links", {"org_id": "A", "management_id": "TRY-STAFF"}).status_code == 400
@@ -1948,6 +1949,7 @@ def test_T15_raw_expiry_cleans_serialized_summary_quotes(env):
         key,payload=conn.execute("SELECT record_key,payload FROM maeum.records WHERE kind='conversation' AND payload->>'session_id'=%s",(sid,)).fetchone()
         summary=payload["intake_snapshot"] | {
             "center_requests":[{"label":"요청","text":marker}],"sources":[marker],
+            "crisis_detected": True, "crisis_notes": [{"text": marker}],
             "slot_evidence":{"cause":{"status":"answered","source_text":marker}},
             "slot_revisions":[{"field":"cause","before":marker,"after":"산책"}],
             "request_results":{"synthetic":{"message":marker,"reply":marker}},
@@ -1962,6 +1964,7 @@ def test_T15_raw_expiry_cleans_serialized_summary_quotes(env):
         assert conn.execute("SELECT count(*) FROM maeum.records WHERE kind='session' AND record_key=%s",(sid,)).fetchone()[0]==0
     detail=report(a,r["intake_id"]).json()
     assert detail["raw_expired"] is True
+    assert detail["summary"]["crisis_detected"] and "crisis_notes" not in detail["summary"]
     assert detail["sources"]=={} and marker not in json.dumps(detail)
     assert "slot_evidence" not in detail["summary"]
     assert "slot_revisions" not in detail["summary"]
@@ -2052,3 +2055,93 @@ def test_registrar_without_membership_can_login_but_cannot_access_tenants(google
         conn.execute("UPDATE maeum.portal_users SET is_registrar=false WHERE id='A0'")
     google_start(c,sent)
     assert post(c,'/auth/google-exchange',{'code':'synthetic-valid-auth-code'}).status_code == 403
+
+def test_crisis_listing_legacy_priority_search_and_count(env):
+    staff = verified()
+    summaries = [{"crisis_detected": True}, {"track": "위기"}, {"red_flags": ["crisis_plan_means"]},
+                 {"track": "정서", "red_flags": []}]
+    ids = []
+    for n, summary in enumerate(summaries):
+        _, _, receipt, _, _ = intake_case(staff)
+        case_id = receipt["intake_id"]
+        ids.append(case_id)
+        with owner() as conn:
+            conn.execute("UPDATE maeum.intakes SET management_id=%s WHERE id=%s", (f"ALERT-{n}", case_id))
+            conn.execute("UPDATE maeum.report_snapshots SET summary=%s WHERE intake_id=%s", (Jsonb(summary), case_id))
+    assert post(staff, "/intakes/" + ids[1] + "/review", {"org_id": "A", "status": "reviewed"}).status_code == 200
+    url = "/api/portal/intakes?org_id=A"
+    items = staff.get(url).json()["items"]
+    assert [(i["id"], i["crisis"]) for i in items] == [(ids[2], True), (ids[0], True), (ids[3], False), (ids[1], True)]
+    assert staff.get(url + "&offset=1&limit=2").json()["items"] == items[1:3]
+    assert staff.get(url + "&search=ALERT-1").json()["items"] == [items[3]]
+    assert staff.get("/api/portal/summary?org_id=A").json()["crisis_unreviewed"] == 2
+    assert [i["crisis_needs_review"] for i in items] == [True, True, False, False]
+
+
+def test_new_crisis_after_review_is_pinned_until_reviewed_again(env):
+    staff = verified()
+    c, sid, receipt, _, _ = intake_case(staff, text="죽고 싶다는 생각이 들어요.")
+    case_id = receipt["intake_id"]
+    newer_id = intake_case(staff)[2]["intake_id"]
+    review_path = "/intakes/" + case_id + "/review"
+    def check(pending):
+        items = staff.get("/api/portal/intakes?org_id=A").json()["items"]
+        assert [row["id"] for row in items] == ([case_id, newer_id] if pending else [newer_id, case_id])
+        assert next(row for row in items if row["id"] == case_id)["crisis_needs_review"] is pending
+        assert staff.get("/api/portal/summary?org_id=A").json()["crisis_unreviewed"] == int(pending)
+    assert post(staff, review_path, {"org_id": "A", "status": "reviewed"}).status_code == 200
+    check(False)
+    response = c.post("/api/chat", json={"session_id": sid, "session_token": receipt["session_token"],
+                                         "message": "여전히 죽고 싶다는 생각이 들어요."})
+    assert response.status_code == 200
+    check(True)
+    assert post(staff, review_path, {"org_id": "A", "status": "needs_followup"}).status_code == 200
+    check(False)
+
+
+def test_report_crisis_quotes_require_raw_permission(env):
+    staff, reader = verified(), verified("a2@example.test")
+    _, _, receipt, _, _ = intake_case(staff, text="죽고 싶다는 생각이 들어요.")
+    case_id = receipt["intake_id"]
+    full = report(staff, case_id).json()
+    limited = report(reader, case_id).json()
+    assert full["summary"]["crisis_notes"][0]["kind"] == "signal"
+    assert "crisis:0" in full["summary"]["slot_evidence"] and "crisis:0" in full["sources"]
+    assert "crisis_notes" not in limited["summary"]
+    for fields in (limited["summary"]["slot_evidence"], limited["sources"]):
+        assert not any(key.startswith("crisis:") for key in fields)
+    assert limited["summary"]["crisis_detected"] is True
+    assert limited["summary"]["crisis_reasons"] == full["summary"]["crisis_reasons"] == ["signal", "track"]
+
+
+def test_update_feed_is_tenant_scoped_and_audits_only_initial_subscription(env):
+    staff, other, restricted = verified(), verified("b0@example.test"), verified("a2@example.test")
+    message = "죽고 싶다는 생각이 들어요."
+    _, _, receipt, _, _ = intake_case(staff, text=message)
+    crisis_id = receipt["intake_id"]
+    detail = report(staff, crisis_id).json()
+    assert detail["status"] == "in_progress"
+    evidence = detail["summary"]["slot_evidence"]["crisis:0"]
+    assert evidence["value"] == message and detail["sources"]["crisis:0"] == [evidence["source"]]
+    _, _, delivered, _, _ = intake_case(staff)
+    intake_case(other, org="B", text=message)
+    with owner() as conn:
+        conn.execute("UPDATE maeum.report_snapshots SET status='complete' WHERE intake_id=%s", (delivered["intake_id"],))
+        conn.execute("UPDATE maeum.intakes SET management_id='TEST-SYNTHETIC' WHERE id=%s", (crisis_id,))
+        conn.execute("UPDATE maeum.intakes SET management_id='TRY-SYNTHETIC' WHERE id=%s", (delivered["intake_id"],))
+        conn.execute("UPDATE maeum.memberships SET permissions=ARRAY['link:issue'] WHERE user_id='A2'")
+        before = conn.execute("SELECT count(*) FROM maeum.audit_events").fetchone()
+        last_seen = conn.execute("SELECT seen_at FROM maeum.portal_sessions WHERE user_id='A0'").fetchone()
+    url = "/api/portal/intakes/updates?org_id=A"
+    assert restricted.get(url + "&initial=1").status_code == 403
+    assert other.get(url).status_code == 403
+    assert client().get(url).status_code == 401
+    data = staff.get(url + "&initial=1").json()
+    assert set(data) == {"complete", "crisis", "test", "server_time"} and data["server_time"]
+    assert set(data["test"]) == {delivered["intake_id"], crisis_id}
+    assert staff.get(url).status_code == staff.get(url + "&initial=0").status_code == 200
+    assert data["complete"] == [delivered["intake_id"]] and data["crisis"] == [crisis_id]
+    with owner() as conn:
+        assert conn.execute("SELECT count(*) FROM maeum.audit_events").fetchone()[0] == before[0] + 1
+        assert conn.execute("SELECT actor_id,org_id FROM maeum.audit_events WHERE action='updates_subscribe'").fetchall() == [("A0", "A")]
+        assert conn.execute("SELECT seen_at FROM maeum.portal_sessions WHERE user_id='A0'").fetchone() == last_seen

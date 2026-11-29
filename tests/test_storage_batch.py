@@ -10,6 +10,12 @@ from app import storage
 from scripts import load_to_sqlite
 
 
+@pytest.mark.parametrize("number", ["010 1234 5678", "010.1234.5678"])
+def test_mobile_phone_separators_do_not_redact_dates_or_amounts(number):
+    text = f"연락처 {number}, 날짜 2026.11.30, 금액 10,123,456원 / 1.234.567원"
+    assert storage.redact_pii(text) == text.replace(number, "[redacted-phone]")
+
+
 def test_append_turn_rejects_path_traversal(tmp_path):
     conv_dir = tmp_path / "conversations"
     for bad in ("../evil", "a/b", "a\\b", "", "x" * 129):

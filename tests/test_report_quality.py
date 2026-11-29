@@ -271,10 +271,24 @@ def _row():
 
 
 def test_summary_only_never_reads_transcript_and_foreign_row_stops_first():
-    conn = _Conn(_row(), permitted=False)
+    row = _row()
+    for key in ("crisis:0", "attention:0"):
+        row["summary"]["slot_evidence"][key] = {"value": key}
+        row["sources"][key] = [{"seq": 1}]
+    row["summary"].update(crisis_detected=True, crisis_reasons=["safety"],
+                          crisis_notes=[{"text": "위기 문장", "kind": "safety"}],
+                          attention_notes=[{"text": "기존 메모"}])
+    conn = _Conn(row, permitted=False)
     result = portal_store.detail(conn, "A", "i")
     assert not any("read_transcript" in query for query in conn.queries)
     assert result["summary"]["slot_evidence"]["expectation"] == {"status": "unconfirmed"}
+    assert "crisis_notes" not in result["summary"] and result["summary"]["crisis_reasons"] == ["safety"]
+    assert result["summary"]["crisis_detected"] and result["summary"]["attention_notes"] == [{"text": "기존 메모"}]
+    for fields in (result["summary"]["slot_evidence"], result["sources"]):
+        assert "crisis:0" not in fields and "attention:0" in fields
+    full = portal_store.detail(_Conn(row, permitted=True), "A", "i")
+    assert full["summary"]["crisis_notes"] == row["summary"]["crisis_notes"]
+    assert "crisis:0" in full["summary"]["slot_evidence"] and "crisis:0" in full["sources"]
 
     missing = _Conn(None, permitted=True)
     with pytest.raises(HTTPException) as error:

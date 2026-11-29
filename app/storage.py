@@ -50,7 +50,7 @@ _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _EMAIL_RE = re.compile(r"\b[^@\s]+@[^@\s]+\.[^@\s]+\b")
 _KOREAN_RRN_RE = re.compile(r"(?<!\d)\d{6}-[1-8]\d{6}(?!\d)")
 _KOREAN_PHONE_RE = re.compile(
-    r"(?<!\d)(?:01[016789]-?\d{3,4}-?\d{4}|0[2-6][1-5]?-?\d{3,4}-?\d{4})(?!\d)"
+    r"(?<!\d)(?:01[016789][ .-]?\d{3,4}[ .-]?\d{4}|0[2-6][1-5]?-?\d{3,4}-?\d{4})(?!\d)"
 )
 _KOREAN_NAME_RE = re.compile(r"(제\s*이름은|이름은)\s*[가-힣]{2,4}")
 _KOREAN_ADDRESS_RE = re.compile(

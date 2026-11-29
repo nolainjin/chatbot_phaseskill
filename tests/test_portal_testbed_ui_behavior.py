@@ -81,7 +81,7 @@ function el(tag,text,cls){return {tag,text,cls,children:[],append(...items){this
     complete = result["complete"]
     sections = [(index, node["children"][0].get("text")) for index, node in enumerate(complete) if node.get("cls") == "report-section"]
     assert sections[0][1] == "접수 완료 때 반영한 추가 내용"
-    assert sections[0][0] > next(i for i, node in enumerate(complete) if "사람 확인 필요" in node.get("text", ""))
+    assert sections[0][0] > next(i for i, node in enumerate(complete) if node.get("cls") == "report-section crisis-box")
     assert [title for _, title in sections].count("접수 완료 때 반영한 추가 내용") == 1
     assert "원문 그대로: 산책, 화요일" in flatten(complete)
     assert "정정 원문 그대로: 목요일" in flatten(complete)

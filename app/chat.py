@@ -75,6 +75,9 @@ class ChatSession:
     participant_id: str | None = None
     crisis_followup_stage: str | None = None
     crisis_ever_detected: bool = False
+    crisis_notes: list[dict] = field(default_factory=list)
+    crisis_last_at: str | None = None
+    crisis_note_kinds: list[str] = field(default_factory=list)
     consent_version: str | None = None
     consented_at: str | None = None
     consent_pack: str | None = None
@@ -386,6 +389,16 @@ def _build_interpersonal_safety_reply(kind: str) -> str:
 
 def _session_summary(session: ChatSession, schema: intake.Schema) -> dict:
     summary = intake.build_summary_json(schema, session.slots)
+    summary["crisis_detected"] = session.crisis_ever_detected or summary["track"] == "위기" or bool(summary["red_flags"])
+    summary["crisis_notes"] = list(session.crisis_notes)
+    summary["crisis_last_at"] = session.crisis_last_at
+    reasons = [kind for kind in ("signal", "safety") if kind in session.crisis_note_kinds]
+    summary["crisis_signal_detected"] = "signal" in reasons
+    if summary["track"] == "위기":
+        reasons.append("track")
+    if summary["red_flags"]:
+        reasons.append("red_flag")
+    summary["crisis_reasons"] = reasons
     if session.track_inferred and summary["track"] in {"정서", "관계"}:
         summary["track_inferred"] = True
     if schema.handoff_mode == "center":
@@ -528,11 +541,7 @@ def _record_center_turn(session: ChatSession, schema: intake.Schema, participant
         if session.closing_draft:
             for item in session.closing_draft.get("items", [session.closing_draft]):
                 item.setdefault("source", source)
-        for key, evidence in session.slot_evidence.items():
-            # Sentences noted on the turn that opened the closing step.
-            if (key.startswith("attention:") and isinstance(evidence, dict) and "source" not in evidence
-                    and evidence.get("source_turn") == session.turns):
-                evidence["source"] = source
+        _link_note_sources(session, session.turns, source)
         for revision in session.slot_revisions:
             same_request = (session.current_request_id is not None
                             and revision.get("source_request_id") == session.current_request_id)
@@ -571,15 +580,43 @@ def _save_retryable_center_input(session: ChatSession, participant_id: str, mess
     for item in session.pending_slot_items:
         if item.get("source_turn") == session.turns:
             item.setdefault("source", source)  # quotes classified before the reply failed
-    for key, evidence in session.slot_evidence.items():
-        if key.startswith("attention:") and isinstance(evidence, dict) and evidence.get("source_turn") == session.turns:
-            evidence.setdefault("source", source)  # noted before the reply failed; a retry adds nothing new
+    _link_note_sources(session, session.turns, source)
     if request_id:
         session.request_results[request_id] = {
             **existing, "status": "retryable", "user_saved": True, "source": source,
             "user_turn": session.turns,
         }
     return source
+
+
+def _link_note_sources(session: ChatSession, turn: int, source: dict) -> None:
+    for key, evidence in session.slot_evidence.items():
+        if (key.startswith(("attention:", "crisis:")) and isinstance(evidence, dict)
+                and evidence.get("source_turn") == turn):
+            evidence.setdefault("source", source)
+
+
+def _mark_crisis(session: ChatSession, kind: str | None = None) -> None:
+    session.crisis_last_at = datetime.now(timezone.utc).isoformat()
+    if kind and kind not in session.crisis_note_kinds:
+        session.crisis_note_kinds.append(kind)
+
+
+def _mark_crisis_fills(session: ChatSession, schema: intake.Schema, fills: dict) -> None:
+    if fills.get("track") == "위기" or any(slot.red_flag and slot.id in fills for slot in schema.slots):
+        _mark_crisis(session)
+
+
+def _record_crisis_note(session: ChatSession, message: str, kind: str) -> None:
+    text = " ".join(storage.redact_pii(message).split())[:600]
+    if not text or len(session.crisis_notes) >= 3 or any(note["text"] == text for note in session.crisis_notes):
+        return
+    index = len(session.crisis_notes)
+    session.crisis_notes.append({"text": text, "kind": kind})
+    session.slot_evidence[f"crisis:{index}"] = {
+        "status": "answered", "value": text, "label": "위기 표현", "category": "crisis",
+        "source_turn": _logical_source_turn(session),
+    }
 
 
 def _logical_source_turn(session: ChatSession) -> int:
@@ -599,6 +636,8 @@ def _retryable_model_result(session: ChatSession, schema: intake.Schema | None,
                             participant_id: str, message: str) -> dict:
     """Preserve model-failed input once and expose failure instead of a fake success."""
     _save_retryable_center_input(session, participant_id, message)
+    if schema is not None and session.crisis_last_at:
+        _persist_intake_snapshot(session, schema, participant_id)
     result = {
         "reply": "입력은 저장했지만 응답 분석을 완료하지 못했어요. 같은 요청으로 다시 시도해 주세요.",
         "turn": session.turns,
@@ -975,7 +1014,10 @@ def _handle_interpersonal_safety_route(
     session.slots.setdefault("chief_complaint", normalized_message)
     reply = _build_interpersonal_safety_reply(kind)
 
-    storage.append_turn(session.session_id, "user", message, participant_id=participant_id)
+    _mark_crisis(session, "safety")
+    _record_crisis_note(session, message, "safety")
+    source = storage.append_turn(session.session_id, "user", message, participant_id=participant_id)
+    _link_note_sources(session, _logical_source_turn(session), source)
     storage.append_turn(session.session_id, "assistant", reply, participant_id=participant_id)
     session.history.append({"role": "user", "content": message})
     session.history.append({"role": "assistant", "content": reply})
@@ -986,7 +1028,7 @@ def _handle_interpersonal_safety_route(
     _persist_intake_snapshot(session, schema, participant_id)
 
     if session.turns >= MAX_TURNS:
-        summary_json = intake.build_summary_json(schema, session.slots)
+        summary_json = _session_summary(session, schema)
         storage.append_turn(
             session.session_id,
             "intake_summary",
@@ -1454,9 +1496,10 @@ def _handle_addiction_route(
     )
     reply = addiction.build_reply(routed_assessment, followup=followup)
     stored_message = message if include_user_in_model_context else _BLOCKED_INPUT_MARKER
-    storage.append_turn(
+    source = storage.append_turn(
         session.session_id, "user", stored_message, participant_id=participant_id
     )
+    _link_note_sources(session, _logical_source_turn(session), source)
     storage.append_turn(session.session_id, "assistant", reply, participant_id=participant_id)
     if include_user_in_model_context:
         session.history.append({"role": "user", "content": message})
@@ -1466,7 +1509,7 @@ def _handle_addiction_route(
     _persist_intake_snapshot(session, schema, participant_id)
 
     if session.turns >= MAX_TURNS:
-        summary_json = intake.build_summary_json(schema, session.slots)
+        summary_json = _session_summary(session, schema)
         storage.append_turn(
             session.session_id,
             "intake_summary",
@@ -1493,7 +1536,8 @@ def _crisis_result(
     quick_replies: list[dict[str, str]] | None = None,
     conversation_ended: bool = False,
 ) -> dict:
-    storage.append_turn(session.session_id, "user", user_message, participant_id=participant_id)
+    source = storage.append_turn(session.session_id, "user", user_message, participant_id=participant_id)
+    _link_note_sources(session, _logical_source_turn(session), source)
     storage.append_turn(session.session_id, "assistant", reply, participant_id=participant_id)
     session.history.append({"role": "user", "content": user_message})
     session.history.append({"role": "assistant", "content": reply})
@@ -1555,10 +1599,12 @@ def _continue_crisis_followup(
     participant_id: str,
     message: str,
 ) -> dict:
-    if session.crisis_followup_stage == _CRISIS_STAGE_SAFETY_CHECK:
+    if session.crisis_followup_stage in {_CRISIS_STAGE_SAFETY_CHECK, _CRISIS_STAGE_SUPPORT}:
         clinical_fills = intake.extract_fake(message, schema, session.slots, session.last_question_slot_id)
         clinical_fills.pop("track", None)
+        _mark_crisis_fills(session, schema, clinical_fills)
         session.slots.update(clinical_fills)
+    if session.crisis_followup_stage == _CRISIS_STAGE_SAFETY_CHECK:
         session.crisis_followup_stage = _CRISIS_STAGE_SUPPORT
         reply = (
             "안전 상태를 접수 내용에 기록했습니다. 저희 상담센터에서 받고 싶은 도움이 "
@@ -1567,9 +1613,6 @@ def _continue_crisis_followup(
         return _crisis_result(session, schema, participant_id, message, reply)
 
     if session.crisis_followup_stage == _CRISIS_STAGE_SUPPORT:
-        clinical_fills = intake.extract_fake(message, schema, session.slots, session.last_question_slot_id)
-        clinical_fills.pop("track", None)
-        session.slots.update(clinical_fills)
         if "crisis_attempt_history" in clinical_fills and "crisis_plan_means" not in session.slots:
             session.crisis_followup_stage = _CRISIS_STAGE_SAFETY_CHECK
             reply = (
@@ -1656,6 +1699,7 @@ def handle_message(
     schema = intake.load_schema(settings.knowledge_dir)
     crisis_signal = schema is not None and intake.crisis_signal_present(message, schema)
     if crisis_signal:
+        _mark_crisis(session, "signal")
         session.crisis_ever_detected = True
     if (session.turns >= MAX_TURNS and not crisis_signal and not session.crisis_ever_detected
             and not (schema and schema.handoff_mode == "center")):
@@ -1679,11 +1723,21 @@ def handle_message(
     hotline_lines: list[str] = []  # the reply model's sentences that point to an emergency line
     question_only = False  # ... and said nothing that answers the question asked
     if schema is not None and session.crisis_followup_stage is not None:
+        if crisis_signal:
+            if session.crisis_followup_stage == _CRISIS_STAGE_COMPLETE:
+                # A closed conversation does not append a source turn.
+                _persist_intake_snapshot(session, schema, effective_participant_id)
+            else:
+                blocked = safety.assess_prompt_injection(message).blocked
+                _record_crisis_note(session, _BLOCKED_INPUT_MARKER if blocked else message, "signal")
         return _continue_crisis_followup(
             session, schema, effective_participant_id, message
         )
     safety_assessment = safety.assess_prompt_injection(message)
     if safety_assessment.blocked:
+        if crisis_signal:
+            # Keep the same marker as the source turn; rejected input is never a report quotation.
+            _record_crisis_note(session, _BLOCKED_INPUT_MARKER, "signal")
         logger.warning(
             "prompt injection blocked session=%s categories=%s fragments=%d digest=%s",
             session_id,
@@ -1691,14 +1745,14 @@ def handle_message(
             len(safety_assessment.decoded_fragments),
             hashlib.sha256(message.encode("utf-8")).hexdigest()[:16],
         )
-        if crisis_signal:
-            session.crisis_ever_detected = True
         # 인젝션성 발화는 LLM에 넘기지 않는다. 단, 자해·자살 신호가 함께 있으면
         # 접수 흐름보다 안전 확인을 우선한다.
         if schema is None:
             reply = _build_guardrail_reply(None, [])
         else:
             crisis_fills = intake.extract_fake(message, schema, session.slots, session.last_question_slot_id)
+            if crisis_fills.get("track") == "위기" and not crisis_signal:
+                _mark_crisis(session)
             if crisis_fills.get("track") == "위기" or session.slots.get("track") == "위기":
                 new_fills = {"track": "위기"}
                 _record_slot_evidence(session, new_fills, message)
@@ -1736,12 +1790,13 @@ def handle_message(
                 closing_prompt, closing_choices = _center_closing_prompt(session, schema)
                 reply = "그 요청은 여기서 다루지 않겠습니다. " + closing_prompt
 
-        storage.append_turn(
+        source = storage.append_turn(
             session_id,
             "user",
             _BLOCKED_INPUT_MARKER,
             participant_id=effective_participant_id,
         )
+        _link_note_sources(session, _logical_source_turn(session), source)
         storage.append_turn(session_id, "assistant", reply, participant_id=effective_participant_id)
         session.history.append({"role": "assistant", "content": reply})
 
@@ -1777,8 +1832,12 @@ def handle_message(
             or session.crisis_ever_detected
         )
         if crisis_detected:
+            if classification.get("track") == "위기" and not crisis_signal:
+                _mark_crisis(session)
             session.crisis_ever_detected = True
             if session.slots.get("track") != "위기":
+                if crisis_signal:
+                    _record_crisis_note(session, message, "signal")
                 return _start_crisis_followup(
                     session, schema, effective_participant_id, message
                 )
@@ -1790,6 +1849,8 @@ def handle_message(
                 schema,
                 effective_participant_id,
             )
+        if crisis_signal:
+            _record_crisis_note(session, message, "signal")
         assessment = addiction.assess(
             message,
             active=session.slots.get("track") == "중독",
@@ -1925,6 +1986,7 @@ def handle_message(
             session.slots.update(new_fills)
             _update_followups(session, schema, {}, None if question_only else asked_slot_id)
             new_fills.update(_apply_pending_items(session, schema))
+        _mark_crisis_fills(session, schema, new_fills)
         if schema.handoff_mode == "center":
             # The classifier's whole sentences first, then the keyword safety net.
             quotes = list(classified.attention) if classified is not None else []
@@ -2010,6 +2072,7 @@ def handle_message(
             # call keeps every other slot (track, crisis plan/means, ...).
             real_fills = {slot_id: value for slot_id, value in real_fills.items()
                           if not answer_classifier.participates(schema, slot_id)}
+        _mark_crisis_fills(session, schema, real_fills)
         _record_slot_evidence(session, real_fills, message)
         session.slots.update(real_fills)
         new_fills.update(real_fills)
@@ -2134,10 +2197,7 @@ def handle_message(
         for item in session.pending_slot_items:
             if item.get("source_turn") == this_turn:
                 item.setdefault("source", source)  # quotes kept pending from this turn
-        for key, evidence in session.slot_evidence.items():
-            # Includes a sentence noted before a failed reply, now retried as this turn.
-            if key.startswith("attention:") and isinstance(evidence, dict) and evidence.get("source_turn") == this_turn:
-                evidence.setdefault("source", source)
+        _link_note_sources(session, this_turn, source)
         for slot_id in new_fills:
             if slot_id in session.slot_evidence:
                 session.slot_evidence[slot_id]["source"] = source

@@ -378,16 +378,37 @@ def shared_review(request: Request, payload: dict = Body(...)):
             "cases": store.shared_review_cases(org_id, link_id, management)}
 
 
+# Shared by the list, the count and the polling feed, including pre-flag snapshots.
+_CRISIS_SQL = """COALESCE(
+    r.summary @> '{"crisis_detected": true}'::jsonb OR r.summary->>'track' = '위기'
+    OR (jsonb_typeof(r.summary->'red_flags') = 'array' AND r.summary->'red_flags' <> '[]'::jsonb),
+    false)"""
+_INTAKE_ROWS = """FROM maeum.intakes i
+    JOIN maeum.report_snapshots r ON r.intake_id=i.id AND r.org_id=i.org_id"""
+_INTAKES_WITH_REVIEW = f"""
+    SELECT i.id,i.management_id,i.created_at,r.status,r.version,r.updated_at,
+           COALESCE(review.status,'unreviewed') AS review_status, {_CRISIS_SQL} AS crisis,
+           ({_CRISIS_SQL} AND (review.created_at IS NULL OR COALESCE(
+               (r.summary->>'crisis_last_at')::timestamptz > review.created_at, false
+           ))) AS crisis_needs_review
+    {_INTAKE_ROWS}
+    LEFT JOIN LATERAL (
+        SELECT v.status,v.created_at FROM maeum.portal_reviews v
+        WHERE v.intake_id=i.id AND v.org_id=i.org_id ORDER BY v.created_at DESC,v.id DESC LIMIT 1
+    ) review ON true
+    WHERE i.org_id=%s"""
+
+
 @router.get("/api/portal/intakes")
 def intakes(request: Request, org_id: str, search: str = Query("", max_length=32),
             offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
     with store.connect() as conn:
         s = tenant(conn, request, org_id, "report:read")
-        rows = conn.execute("SELECT i.id,i.management_id,i.created_at,r.status,r.version,r.updated_at,"
-                            "coalesce((SELECT status FROM maeum.portal_reviews v WHERE v.intake_id=i.id AND v.org_id=i.org_id ORDER BY v.created_at DESC,v.id DESC LIMIT 1),'unreviewed') AS review_status "
-                            "FROM maeum.intakes i JOIN maeum.report_snapshots r ON r.intake_id=i.id AND r.org_id=i.org_id "
-                            "WHERE i.org_id=%s AND i.management_id LIKE %s ORDER BY i.created_at DESC,i.id LIMIT %s OFFSET %s",
-                            (org_id, "%" + search.replace("%", "\\%").replace("_", "\\_") + "%", limit, offset)).fetchall()
+        rows = conn.execute(f"""
+            {_INTAKES_WITH_REVIEW} AND i.management_id LIKE %s
+            ORDER BY crisis_needs_review DESC,i.created_at DESC,i.id
+            LIMIT %s OFFSET %s""",
+            (org_id, "%" + search.replace("%", "\\%").replace("_", "\\_") + "%", limit, offset)).fetchall()
         store.audit(conn, org_id, s["user_id"], "list_view", org_id)
         return {"items": rows, "offset": offset, "limit": limit}
 
@@ -396,11 +417,38 @@ def intakes(request: Request, org_id: str, search: str = Query("", max_length=32
 def summary(request: Request, org_id: str):
     with store.connect() as conn:
         s = tenant(conn, request, org_id, "report:read")
-        row = conn.execute("SELECT count(*) AS total,count(*) FILTER(WHERE r.status='complete') AS complete,"
-                           "count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM maeum.portal_reviews v WHERE v.org_id=i.org_id AND v.intake_id=i.id)) AS unreviewed "
-                           "FROM maeum.intakes i JOIN maeum.report_snapshots r ON r.intake_id=i.id AND r.org_id=i.org_id WHERE i.org_id=%s", (org_id,)).fetchone()
+        row = conn.execute(f"""
+            SELECT count(*) AS total, count(*) FILTER (WHERE status='complete') AS complete,
+                   count(*) FILTER (WHERE review_status='unreviewed') AS unreviewed,
+                   count(*) FILTER (WHERE crisis_needs_review) AS crisis_unreviewed
+            FROM ({_INTAKES_WITH_REVIEW}) cases""", (org_id,)).fetchone()
         store.audit(conn, org_id, s["user_id"], "summary_view", org_id)
         return row
+
+
+@router.get("/api/portal/intakes/updates")
+def intake_updates(request: Request, org_id: str, initial: str = ""):
+    # A background poll isn't user activity. Validate normally but discard the idle-timer write.
+    with auth.connect() as auth_conn, auth_conn.transaction(force_rollback=True):
+        s = auth.session(auth_conn, request)
+    auth.limit("intake-updates:" + s["user_id"], count=12, seconds=60)
+    with store.connect() as conn:
+        store.context(conn, s["user_id"], org_id, "report:read", s["token_hash"])
+        if initial == "1":
+            store.audit(conn, org_id, s["user_id"], "updates_subscribe", org_id)
+        return conn.execute(f"""
+            WITH complete AS (
+                SELECT i.id,i.management_id,r.updated_at {_INTAKE_ROWS} WHERE i.org_id=%s AND r.status='complete'
+                ORDER BY r.updated_at DESC,i.id LIMIT 50
+            ), crisis AS (
+                SELECT i.id,i.management_id,r.updated_at {_INTAKE_ROWS} WHERE i.org_id=%s AND {_CRISIS_SQL}
+                ORDER BY r.updated_at DESC,i.id LIMIT 50
+            )
+            SELECT ARRAY(SELECT id FROM complete ORDER BY updated_at DESC,id) AS complete,
+                   ARRAY(SELECT id FROM crisis ORDER BY updated_at DESC,id) AS crisis,
+                   ARRAY(SELECT id FROM (SELECT id,management_id FROM complete UNION SELECT id,management_id FROM crisis) feed
+                         WHERE management_id LIKE 'TEST-%%' OR management_id LIKE 'TRY-%%' ORDER BY id) AS test,
+                   now() AS server_time""", (org_id, org_id)).fetchone()
 
 
 @router.get("/api/portal/intakes/{intake_id}")
