@@ -92,7 +92,7 @@ def test_unauthorized_clear_removes_sensitive_portal_dom():
 def test_institution_testbed_is_separate_from_global_admin():
     html, script = source("index.html"), source("app.js")
     assert 'id="institution-testbed-start"' in html
-    assert '이 기관의 목록·집계·보고서에 포함됩니다' in html
+    assert '<p class="hint">실제 내담자 정보는 입력하지 마세요.</p>' in html
     assert 'api("/institutions/testbed","POST",{org_id:orgId})' in script
     assert 'if(!has("link:issue")||!org) return' in script
     assert '$("institution-testbed-start").disabled = !has("link:issue")' in script

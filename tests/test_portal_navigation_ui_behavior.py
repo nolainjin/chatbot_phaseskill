@@ -9,8 +9,8 @@ SCRIPT = (Path(__file__).resolve().parents[1] / "static/portal/app.js").read_tex
 def run(source, assertions, setup=""):
     code = """
 const vm = require('node:vm');
-function node(tag='', text='') {
- return {tag,text,dataset:{},attributes:{},children:[],hidden:false,
+function node(tag='', text='', className='') {
+ return {tag,text,className,dataset:{},attributes:{},children:[],hidden:false,
   append(...items){this.children.push(...items)},
   prepend(...items){this.children.unshift(...items)},
   replaceChildren(...items){this.children=items},
@@ -109,6 +109,17 @@ console.log(JSON.stringify({ids:nodes.cases.children.map(x=>x.dataset.caseId),
                       "prev": True, "next": True}
 
 
+def test_search_status_clears_when_returning_to_unfiltered_list():
+    source = SCRIPT[SCRIPT.index("async function list()"):SCRIPT.index("async function showReport(")]
+    result = run(source, """
+c.offset=0;c.api=async()=>({items:[]});
+nodes.search.value='TEST-18';await c.list();
+await nodes.cases.children[1].action();
+console.log(JSON.stringify(nodes['search-status'].textContent));
+""", setup="c.resetCaseView=()=>{};")
+    assert result == ""
+
+
 def test_logout_success_is_not_discarded_when_institution_changes():
     source = SCRIPT[SCRIPT.index("async function api("):SCRIPT.index("function clearWorkspace()")]
     result = run(source, """
@@ -133,17 +144,58 @@ c.api=async()=>({management_id:'TEST-QUALITY',status:'complete',updated_at:'2026
  sources:{symptom_context:[{day:'2026-11-05',seq:6},{day:'2026-11-05',seq:12}]},reviews:[]});
 await c.showReport('1');
 const walk=n=>[n,...n.children.flatMap(walk)];
-const fields=walk(nodes.report).filter(n=>n.children[0]?.text==='상담 기대');
+const field=walk(nodes.report).find(n=>n.className==='field' && walk(n).some(child=>child.text==='상담 기대'));
 const all=walk(nodes.report).map(n=>n.text);
-console.log(JSON.stringify({expectation:fields[0].children.map(n=>n.text),
+console.log(JSON.stringify({expectation:walk(field).map(n=>n.text).filter(Boolean),
  staleValueVisible:all.includes('오래된 잘못된 값'),
  timingOccurrences:all.filter(t=>t==='저녁에 책상에 앉으면요').length,
  repairNotices:all.filter(t=>t?.includes('미확인 항목은 상담사가 직접 확인')).length,
  sources:all.filter(t=>t?.startsWith('출처 #'))}));
 """)
-    assert result == {"expectation": ["상담 기대", "unconfirmed", "미확인"],
+    assert result == {"expectation": ["상담 기대", "미확인"],
                       "staleValueVisible": False, "timingOccurrences": 1,
                       "repairNotices": 1, "sources": ["출처 #6", "출처 #12"]}
+
+
+def test_report_field_headers_sources_review_row_and_saved_time():
+    statuses = SCRIPT[SCRIPT.index("const intakeStatus"):SCRIPT.index("const portalTitle")]
+    report = SCRIPT[SCRIPT.index("async function showReport("):SCRIPT.index('$("google-login").onclick')]
+    result = run(statuses + report, """
+const statuses=['answered','confirmed','unconfirmed','unclear','declined','not_applicable'];
+const entries=fn=>Object.fromEntries(statuses.map(status=>[status,fn(status)]));
+const updated='2026-11-05T00:00:00Z';
+const data={management_id:'TEST-18',status:'complete',updated_at:updated,version:42,
+ review_status:'unreviewed',reviews:[{actor_id:'tester',status:'needs_followup',created_at:updated}],
+ summary:{slot_evidence:entries(status=>({status,value:'값'})),
+ center_requests:[{label:'요청',text:'요청 내용',status:'unclear'}]},
+ slot_labels:entries(status=>status),
+ sources:{answered:[{seq:2},{seq:3}],'center_request:0':[{seq:4}]}};
+c.api=async()=>data;c.has=()=>true;await c.showReport('18');
+const walk=n=>[n,...n.children.flatMap(walk)];
+const all=walk(nodes.report);
+const fields=Object.fromEntries(all.filter(n=>n.className==='field').map(n=>{
+ const [head,value]=n.children;
+ return [head.children[0].text,{head:head.className,first:head.children[0].tag,
+  chips:walk(head).filter(i=>i.className==='field-state').map(i=>i.text),
+  sources:walk(head).filter(i=>i.tag==='button').map(i=>i.text),valueTag:value.tag}];
+}));
+const review=nodes.report.children.find(n=>n.children[0]?.text==='상담사 검토 상태');
+const meta=all.find(n=>n.className==='report-meta').children.map(n=>n.text);
+console.log(JSON.stringify({fields,review:review.children.map(n=>n.text),
+ actions:review.children[1].children.map(n=>[n.tag,n.text]),
+ saved:meta.filter(text=>text.startsWith('저장 시각')),timestamp:new Date(updated).toLocaleString()}));
+""")
+    fields = result["fields"]
+    assert all((f["head"], f["first"], f["valueTag"]) == ("field-header", "strong", "p") for f in fields.values())
+    assert {key: field["chips"] for key, field in fields.items()} == {
+        "answered": [], "confirmed": [], "unconfirmed": [], "unclear": ["추가 확인 필요"],
+        "declined": ["답변하지 않음"], "not_applicable": ["해당 없음"], "요청": ["추가 확인 필요"],
+    }
+    assert fields["answered"]["sources"] == ["출처 #2", "출처 #3"]
+    assert fields["요청"]["sources"] == ["원문 출처 #4"]
+    assert result["saved"] == [f"저장 시각: {result['timestamp']}"]
+    assert result["actions"] == [["span", "상담사 미확인"], ["button", "담당자 확인 완료"], ["button", "추가 확인 필요"]]
+    assert result["review"] == ["상담사 검토 상태", "", f"tester · 추가 확인 필요 · {result['timestamp']}"]
 
 
 def test_unchanged_report_has_no_repair_notice():

@@ -57,6 +57,7 @@ main > .environment, .field-state {
   font-size: 12px;
   font-weight: 600;
 }
+body:has(#workspace:not([hidden])) .environment { display: none; }
 main > .environment { margin: 0 var(--page-edge) 20px; }
 #workspace { margin-bottom: 32px; }
 #workspace > section, #workspace > #layout { margin-bottom: 32px; }
@@ -179,6 +180,7 @@ details form { margin-bottom: 16px; }
 .metric.crisis-count, .metric.crisis-count strong { color: var(--red); }
 #institution-testbed { margin-top: 20px; padding-inline: 16px; border: 1px solid var(--border); border-radius: 8px; }
 #institution-testbed[open] { padding-bottom: 16px; }
+:is(#testbed-result, #institution-testbed-result) > strong { display: block; }
 #institution-testbed-result > :last-child { margin-bottom: 0; }
 
 #updates { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; }
@@ -238,7 +240,9 @@ details form { margin-bottom: 16px; }
 .field { padding-block: 12px; }
 .field + .field { border-top: 1px solid var(--divider); }
 .field strong { display: block; font-size: 15px; }
-.field-state { display: inline-block; margin-top: 4px; }
+.field-header, .field-sources, .review-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.field-sources { margin-inline-start: auto; max-width: 100%; justify-content: flex-end; }
+.field-sources button, .review-actions button { margin-inline: 0; }
 .field p, .turn p { margin: 6px 0; white-space: pre-wrap; line-height: 1.6; }
 button.source-button {
   position: relative; min-height: 30px; margin-block: 3px; padding: 3px 12px; border-radius: 32px;
@@ -261,7 +265,7 @@ button.source-button:enabled:hover { color: var(--blue); border-color: var(--blu
   padding: 16px 20px; border: 1px solid #ffd8a8; border-left-width: 3px;
   border-radius: 8px; background: #fff4e6;
 }
-#report > .report-section + button.secondary {
+#report .review-actions > button:first-of-type {
   --fill: var(--blue); --text: white; --stroke: var(--blue);
   --hover-fill: var(--pressed); --hover-stroke: var(--pressed);
 }
@@ -312,13 +316,13 @@ button.source-button:enabled:hover { color: var(--blue); border-color: var(--blu
 <details><summary>초대 수락</summary><form id="invite-accept"><label for="invite-token">캡처 메일의 초대 코드</label><input id="invite-token" required autocomplete="off"><label for="invite-password">새 비밀번호 (12자 이상)</label><input id="invite-password" type="password" minlength="12" required autocomplete="new-password"><button>초대 수락</button></form></details></section>
 <section id="signup" class="narrow" hidden><h2>회원가입/신청</h2><p>이메일 주소만 입력해 주세요. 관리자가 소속 기관과 권한을 확인해 등록한 뒤 코드로 로그인할 수 있습니다.</p><form id="signup-form"><label for="signup-email">이메일</label><input id="signup-email" type="email" autocomplete="email" maxlength="254" required><button>가입 신청하기</button></form><p id="signup-status" role="status"></p><button id="signup-back" class="secondary">로그인으로 돌아가기</button></section>
 <section id="email-verify" class="narrow" hidden><h2>이메일 인증번호 입력</h2><p id="email-code-status" class="hint"></p><form id="email-code-form"><label for="email-code">인증번호</label><input id="email-code" inputmode="numeric" pattern="[0-9]{6,10}" minlength="6" maxlength="10" autocomplete="one-time-code" required><p class="hint">메일에 표시된 숫자를 입력해 주세요. 인증번호는 10분 동안 한 번만 사용할 수 있습니다.</p><button>코드로 로그인</button></form><button id="email-resend" class="secondary">인증번호 다시 받기</button><button id="email-back" class="secondary">다른 이메일로 로그인</button></section>
-<section id="verify" class="narrow" hidden><h2>이메일로 기기 확인</h2><p>최초 이용과 새 브라우저에서 확인합니다. IP 변경만으로 다시 확인하지 않습니다.</p><button id="send-code">인증번호 받기</button><p id="send-status" class="hint"></p>
+<section id="verify" class="narrow" hidden><h2>이메일로 기기 확인</h2><button id="send-code">인증번호 받기</button><p id="send-status" class="hint"></p>
 <form id="code-form"><label for="code">8자리 인증번호</label><input id="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="one-time-code" required>
-<label><input id="remember" type="checkbox"> 개인 기기에서 기억하기</label><p class="hint">공용 PC에서는 선택하지 마세요. 신뢰 기간의 임시 로컬 기본값은 30일이며 설정으로 변경할 수 있습니다.</p><button>확인하고 입장</button></form><button id="pending-logout" class="secondary">로그아웃</button></section>
+<label><input id="remember" type="checkbox"> 개인 기기에서 기억하기</label><p class="hint">공용 PC에서는 선택하지 마세요.</p><button>확인하고 입장</button></form><button id="pending-logout" class="secondary">로그아웃</button></section>
 <div id="workspace" hidden>
 <p id="session-info" class="hint" hidden></p>
 <section id="admin-denied" hidden><h2>관리자 권한이 필요합니다</h2><p>이 계정은 전역 관리자 화면을 열 수 없습니다.</p><a href="/portal">기관 포털로 돌아가기</a></section>
-<section id="institution-toolbar"><div class="row"><div><label for="org">소속 기관</label><select id="org"></select></div><div><button id="refresh">새로고침</button><button id="logout" class="secondary">로그아웃</button></div></div><div id="metrics" class="metrics"></div><details id="institution-testbed" class="report-section"><summary>챗봇 테스트</summary><button id="institution-testbed-start" type="button" disabled>새 챗봇 테스트 링크 만들기</button><p id="institution-testbed-permission" class="hint"></p><p class="hint">실제 내담자 정보는 입력하지 마세요. 새 TEST- 접수는 이 기관의 목록·집계·보고서에 포함됩니다.</p><div id="institution-testbed-result" role="status" aria-live="polite"></div></details></section>
+<section id="institution-toolbar"><div class="row"><div><label for="org">소속 기관</label><select id="org"></select></div><div><button id="refresh">새로고침</button><button id="logout" class="secondary">로그아웃</button></div></div><div id="metrics" class="metrics"></div><details id="institution-testbed" class="report-section"><summary>챗봇 테스트</summary><button id="institution-testbed-start" type="button" disabled>새 챗봇 테스트 링크 만들기</button><p id="institution-testbed-permission" class="hint"></p><p class="hint">실제 내담자 정보는 입력하지 마세요.</p><div id="institution-testbed-result" role="status" aria-live="polite"></div></details></section>
 <div id="updates"><div id="update-message" role="status" aria-atomic="true"></div><div id="update-delay" role="status"></div><div id="update-actions" hidden><button type="button" id="update-refresh">목록 새로고침</button><button type="button" id="update-dismiss" class="secondary">닫기</button></div></div>
 <div id="layout"><section id="case-list" aria-labelledby="case-list-title"><h2 id="case-list-title">기관 접수 목록</h2><form id="search-form" role="search"><label for="search">관리번호로 사례 찾기</label><input id="search" maxlength="32" placeholder="예: D-101"><button class="secondary">목록 검색</button></form><p id="search-status" class="hint" role="status" aria-live="polite"></p><div id="cases"></div><button id="prev" class="secondary">이전</button><button id="next" class="secondary">다음</button></section>
 <section id="report" aria-live="polite"><h2>접수 보고서</h2><p>목록에서 사례를 선택하면 핵심 요약부터 확인할 수 있습니다.</p></section></div>

@@ -380,7 +380,7 @@ async function selectOrg() {
   $("link-result").replaceChildren();
   $("institution-testbed-result").replaceChildren();
   $("institution-testbed-start").disabled = !has("link:issue");
-  $("institution-testbed-permission").textContent = has("link:issue") ? "선택 기관: " + $("org").selectedOptions[0].textContent : "테스트 링크를 만들려면 이 기관의 접수 링크 발급 권한이 필요합니다.";
+  $("institution-testbed-permission").textContent = has("link:issue") ? "" : "테스트 링크를 만들려면 이 기관의 접수 링크 발급 권한이 필요합니다.";
   if (has("report:read")) startUpdates();
   await refresh();
 }
@@ -419,7 +419,7 @@ async function list() {
   if (request !== listVersion) return;
   $("cases").replaceChildren();
   const search = $("search").value.trim();
-  $("search-status").textContent = search ? "관리번호 ‘" + search + "’ 검색 결과" : "전체 접수 목록";
+  $("search-status").textContent = search ? "관리번호 ‘" + search + "’ 검색 결과" : "";
   if(!data.items.length) {
     $("cases").append(el("p", search ? "검색한 관리번호와 일치하는 접수가 없습니다. 번호를 확인하거나 검색을 지워 전체 목록을 보세요." : "아직 접수된 내용이 없습니다."));
     if(search) $("cases").append(button("검색 지우고 전체 목록 보기",async()=>{$("search").value="";offset=0;resetCaseView();await list();$("search").focus();}));
@@ -449,7 +449,7 @@ async function showReport(id) {
   const back = button("접수 목록으로", returnToCases);
   back.className="secondary back-to-cases"; target.prepend(back);
   const meta=el("div",undefined,"report-meta");
-  [["관리번호",r.management_id],["접수 상태",intakeStatus(r.status)],["검토 상태",reviewStatus(reportReviewStatus)],["저장 시각·버전",new Date(r.updated_at).toLocaleString()+" · v"+r.version]].forEach(([label,value])=>meta.append(el("p",label+": "+value)));
+  [["관리번호",r.management_id],["접수 상태",intakeStatus(r.status)],["검토 상태",reviewStatus(reportReviewStatus)],["저장 시각",new Date(r.updated_at).toLocaleString()]].forEach(([label,value])=>meta.append(el("p",label+": "+value)));
   if(/^TEST-/.test(r.management_id)) meta.append(el("p","자료 구분: TESTBED 합성 자료"));
   target.append(meta);
   const reportRepairs=r.summary.report_quality?.repairs;
@@ -477,10 +477,29 @@ async function showReport(id) {
     box.append(el("p", "대화 중 자해·자살·타해나 안전을 위협받는다는 표현이 규칙이나 AI 판단에 걸리면 표시합니다. 위험 정도를 판단한 것이 아니니 직접 확인해 주세요.", "hint"));
     target.append(box);
   }
+  const canReadSources = has("raw:read") && !r.raw_expired;
+  const originalSourceButton = source => sourceLink("원문 출처 #"+source.seq, source);
+  function reportField(label, value, state, sources, makeSourceButton = originalSourceButton) {
+    const field = el("div", undefined, "field");
+    const header = el("div", undefined, "field-header");
+    header.append(el("strong", label));
+    if (state && !["answered", "confirmed", "unconfirmed"].includes(state)) {
+      header.append(el("span", evidenceStatus(state), "field-state"));
+    }
+    if (canReadSources && sources?.length) {
+      const buttons = el("div", undefined, "field-sources");
+      sources.forEach(source => buttons.append(makeSourceButton(source)));
+      header.append(buttons);
+    }
+    field.append(header, el("p", value));
+    return field;
+  }
   if(Array.isArray(r.summary.attention_notes)&&r.summary.attention_notes.length){
     const attention=el("div",undefined,"report-section attention-notes");
-    attention.append(el("h3","상담사 확인 필요"),el("p","가족이나 집에 대한 두려움을 말한 문장을 쪼개지 않고 그대로 남겼습니다. 상담사가 직접 확인해 주세요.","hint"));
-    r.summary.attention_notes.forEach((note,index)=>{const field=el("div",undefined,"field");field.append(el("strong","가족·집에 대한 두려움"),el("p",note.text||""));if(has("raw:read")&&!r.raw_expired)(r.sources["attention:"+index]||[]).forEach(source=>field.append(sourceLink("원문 출처 #"+source.seq,source)));attention.append(field);});
+    attention.append(el("h3","상담사 확인 필요"));
+    r.summary.attention_notes.forEach((note, index) => {
+      attention.append(reportField("가족·집에 대한 두려움", note.text || "", null, r.sources?.["attention:"+index]));
+    });
     target.append(attention);
   }
   const slots=r.summary.slots||{};
@@ -495,25 +514,36 @@ async function showReport(id) {
   visibleKeys.forEach(key=>{
     const label=r.slot_labels[key]; const item=evidence[key]||{}; const state=item.status||(slots[key]?"answered":"unconfirmed");
     const value=state==="unconfirmed"?"미확인":item.value||slots[key]||(state==="declined"?"답변하지 않음":state==="not_applicable"?"해당 없음":"미확인");
-    const field=el("div",undefined,"field");field.append(el("strong",label),el("span",evidenceStatus(state),"field-state"),el("p",value));
-    if(has("raw:read") && !r.raw_expired) (r.sources[key]||[]).forEach(source=>field.append(sourceLink("출처 #"+source.seq,source)));
+    const field = reportField(label, value, state, r.sources?.[key], source => sourceLink("출처 #"+source.seq, source));
     (coreKeys.includes(key)?summarySection:detailSection).append(field);
   });
-  const completedAdditional = r.status === "complete" && Boolean(r.summary.center_requests?.length);
-  const requestSection=el("div",undefined,"report-section");
-  requestSection.append(el("h3", completedAdditional ? "접수 완료 때 반영한 추가 내용" : "센터 요청"));
-  if(!completedAdditional) requestSection.append(el("p","아직 접수 완료 때 반영한 추가 내용이 없습니다.","hint"));
-  if(r.summary.center_requests?.length) r.summary.center_requests.forEach((v,index)=>{const field=el("div",undefined,"field");field.append(el("strong",v.label||v.category||"센터에 전할 내용"),el("span",evidenceStatus(v.status||"confirmed"),"field-state"),el("p",v.text));if(has("raw:read")&&!r.raw_expired)(r.sources["center_request:"+index]||[]).forEach(source=>field.append(sourceLink("원문 출처 #"+source.seq,source)));requestSection.append(field);});
-  if(completedAdditional){
-    target.append(requestSection);
-    const caveat = "대화에서 모은 기록에는 정정 전 표현이 남아 있을 수 있습니다. 접수 완료 때 반영한 추가 내용과 함께 확인해 주세요.";
-    target.append(el("p", caveat + (has("raw:read")&&!r.raw_expired ? " 필요한 경우 원문 출처도 함께 확인해 주세요." : ""), "hint"));
+  const sections = [summarySection, detailSection];
+  if (r.summary.center_requests?.length) {
+    const completedAdditional = r.status === "complete";
+    const requestSection = el("div", undefined, "report-section");
+    requestSection.append(el("h3", completedAdditional ? "접수 완료 때 반영한 추가 내용" : "센터 요청"));
+    r.summary.center_requests.forEach((v, index) => {
+      requestSection.append(reportField(v.label || v.category || "센터에 전할 내용", v.text, v.status || "confirmed",
+        canReadSources ? r.sources["center_request:"+index] : null));
+    });
+    if (completedAdditional) {
+      const caveat = "대화에서 모은 기록에는 정정 전 표현이 남아 있을 수 있습니다. 접수 완료 때 반영한 추가 내용과 함께 확인해 주세요.";
+      sections.unshift(requestSection, el("p", caveat + (canReadSources ? " 필요한 경우 원문 출처도 함께 확인해 주세요." : ""), "hint"));
+    } else {
+      sections.push(requestSection);
+    }
   }
-  target.append(summarySection,detailSection);
-  if(!completedAdditional) target.append(requestSection);
-  const reviewSection=el("div",undefined,"report-section");reviewSection.append(el("h3","상담사 검토 상태"),el("p",reviewStatus(reportReviewStatus)+" · 센터 보고서 등록과 상담사 검토는 서로 다른 단계입니다.","hint"));target.append(reviewSection);
-  if(has("review:write")) target.append(button("담당자 확인 완료",async()=>{await api("/intakes/"+id+"/review","POST",{org_id:org,status:"reviewed"});await showReport(id);await refresh();}),button("추가 확인 필요",async()=>{await api("/intakes/"+id+"/review","POST",{org_id:org,status:"needs_followup"});await showReport(id);await refresh();}));
-  r.reviews.forEach(v=>target.append(el("p",v.actor_id+" · "+(v.status==="reviewed"?"확인 완료":"추가 확인 필요")+" · "+new Date(v.created_at).toLocaleString(),"hint")));
+  target.append(...sections);
+  const reviewSection = el("div", undefined, "report-section");
+  const reviewActions = el("div", undefined, "review-actions");
+  reviewActions.append(el("span", reviewStatus(reportReviewStatus), "badge"));
+  if (has("review:write")) {
+    reviewActions.append(button("담당자 확인 완료",async()=>{await api("/intakes/"+id+"/review","POST",{org_id:org,status:"reviewed"});await showReport(id);await refresh();}),
+      button("추가 확인 필요",async()=>{await api("/intakes/"+id+"/review","POST",{org_id:org,status:"needs_followup"});await showReport(id);await refresh();}));
+  }
+  reviewSection.append(el("h3", "상담사 검토 상태"), reviewActions);
+  r.reviews.forEach(v=>reviewSection.append(el("p",v.actor_id+" · "+(v.status==="reviewed"?"확인 완료":"추가 확인 필요")+" · "+new Date(v.created_at).toLocaleString(),"hint")));
+  target.append(reviewSection);
   const raw=el("div");raw.id="raw";
   let sourceOrigin = null;
   const returnToField=button("보고서 항목으로 돌아가기",()=>{
@@ -599,13 +629,12 @@ function renderTestbedResult(result,orgId,container,canRead){
   const target=new URL(result.url,location.origin);
   if(!["http:","https:"].includes(target.protocol) || target.origin!==location.origin) throw new Error("안전한 테스트 링크를 확인하지 못했습니다.");
   const link=el("a","새 챗봇 테스트 열기");link.href=target.href;link.target="_blank";link.rel="noopener noreferrer";
-  container.replaceChildren(el("strong","관리번호 "+result.management_id),el("p","선택 기관의 합성 접수로 저장되며 집계·목록·보고서에서 TEST 관리번호로 구분됩니다."),link);
+  container.replaceChildren(el("strong","관리번호 "+result.management_id),link);
   if(canRead){
     const reportLink=el("a","이 테스트의 접수·보고서 확인");
     reportLink.href="/portal?org_id="+encodeURIComponent(orgId)+"&search="+encodeURIComponent(result.management_id);
     reportLink.target="_blank";reportLink.rel="noopener noreferrer";
     const row=el("p");row.append(reportLink);container.append(row);
-    container.append(el("p","챗봇에서 동의하면 접수 목록에 나타납니다. 대화 후 ‘확인한 내용 전달하기’를 누른 다음 보고서를 확인해 주세요.","hint"));
   }
   link.focus();
 }

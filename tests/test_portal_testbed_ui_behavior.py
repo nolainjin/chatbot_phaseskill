@@ -25,12 +25,23 @@ function run(value,canRead=true){
 const valid={synthetic:true,management_id:'TEST-ABC',url:'/?ticket=synthetic'};
 console.log(JSON.stringify({valid:run(valid),withoutRead:run(valid,false),external:run({...valid,url:'https://evil.test/'}),notTest:run({...valid,management_id:'REAL-ABC'}),notSynthetic:run({...valid,synthetic:false})}));
 """.replace("FUNCTION", json.dumps(function)))
-    links = result["valid"]["children"]
-    assert links[2]["href"] == "https://example.test/?ticket=synthetic"
-    assert links[2]["rel"] == "noopener noreferrer"
-    assert links[2]["focused"]
-    assert links[3]["children"][0]["href"] == "/portal?org_id=org-a&search=TEST-ABC"
-    assert len(result["withoutRead"]["children"]) == 3
+    for mode in ("valid", "withoutRead"):
+        management, link, *extra = result[mode]["children"]
+        assert management["text"] == "관리번호 TEST-ABC"
+        assert link["text"] == "새 챗봇 테스트 열기"
+        assert link["href"] == "https://example.test/?ticket=synthetic"
+        assert link["rel"] == "noopener noreferrer"
+        assert link["focused"]
+        if mode == "valid":
+            row, = extra
+            report_link, = row["children"]
+            assert report_link["text"] == "이 테스트의 접수·보고서 확인"
+            assert report_link["href"] == "/portal?org_id=org-a&search=TEST-ABC"
+        else:
+            assert not extra
+        rendered = json.dumps(result[mode], ensure_ascii=False)
+        assert "선택 기관의 합성 접수로 저장되며" not in rendered
+        assert "챗봇에서 동의하면 접수 목록에 나타납니다." not in rendered
     assert all(result[name].get("error") for name in ("external", "notTest", "notSynthetic"))
 
 
@@ -91,5 +102,7 @@ function el(tag,text,cls){return {tag,text,cls,children:[],append(...items){this
         assert not any(text.startswith("원문 출처 #") for text in flatten(result[name]))
     for name in ("empty", "progress"):
         assert "접수 완료 때 반영한 추가 내용" not in flatten(result[name])
-        assert "아직 접수 완료 때 반영한 추가 내용이 없습니다." in flatten(result[name])
+        assert "아직 접수 완료 때 반영한 추가 내용이 없습니다." not in flatten(result[name])
+    assert "센터 요청" not in flatten(result["empty"])
+    assert "센터 요청" in flatten(result["progress"])
     assert "정정 원문 그대로: 목요일" in flatten(result["progress"])
